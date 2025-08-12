@@ -1,9 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
 import { YoutubeLoader } from "@langchain/community/document_loaders/web/youtube";
+import OpenAI from "openai";
+
+// Initialize OpenAI client with error handling
+let openai: OpenAI | null = null;
+try {
+  openai = new OpenAI({
+    apiKey: process.env.OPENAI_API_KEY || "",
+  });
+} catch (error) {
+  console.error("Failed to initialize OpenAI client:", error);
+}
 
 export async function POST(request: NextRequest) {
   try {
-    const { videoId } = await request.json();
+    // Parse request body
+    let videoId: string;
+    try {
+      const body = await request.json();
+      videoId = body.videoId;
+    } catch (parseError) {
+      return NextResponse.json(
+        { error: "Invalid request body. Expected JSON with videoId." },
+        { status: 400 }
+      );
+    }
 
     if (!videoId) {
       return NextResponse.json(
@@ -12,7 +33,20 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    console.log(`Attempting to fetch transcript for video ID: ${videoId}`);
+    // Check OpenAI configuration
+    if (!process.env.OPENAI_API_KEY) {
+      return NextResponse.json(
+        { error: "OpenAI API key not configured. Please check your environment variables." },
+        { status: 500 }
+      );
+    }
+
+    if (!openai) {
+      return NextResponse.json(
+        { error: "OpenAI client initialization failed" },
+        { status: 500 }
+      );
+    }
 
     // Construct the full YouTube URL from video ID
     const youtubeUrl = `https://www.youtube.com/watch?v=${videoId}`;
@@ -33,19 +67,6 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // Extract transcript data from LangChain documents
-      const transcript = docs.map((doc, index) => {
-        const metadata = doc.metadata;
-        const startTime = metadata.start || index * 5;
-        const duration = metadata.duration || 5;
-        
-        return {
-          text: doc.pageContent,
-          duration: duration * 1000, // Convert to milliseconds
-          offset: startTime * 1000, // Convert to milliseconds
-        };
-      });
-
       // Get video title from metadata if available
       let title = "YouTube Video";
       if (docs[0]?.metadata?.title) {
@@ -54,40 +75,46 @@ export async function POST(request: NextRequest) {
         title = `Video ID: ${videoId}`;
       }
 
-      console.log(`Successfully extracted transcript with ${transcript.length} segments`);
+      // Combine all transcript text
+      const fullTranscript = docs.map(doc => doc.pageContent).join(" ");
+
+      // Process transcript with OpenAI to create structured notes
+      const structuredNotes = await createStructuredNotes(fullTranscript, title);
 
       return NextResponse.json({
-        transcript,
+        notes: structuredNotes,
         title,
         videoId,
-        metadata: docs[0]?.metadata || {}
+        metadata: docs[0]?.metadata || {},
+        transcriptLength: fullTranscript.length
       });
 
     } catch (loaderError) {
-      console.error("LangChain YouTube loader error:", loaderError);
-      
       // Fallback: Try direct YouTube API as backup
       try {
         const response = await fetch(`https://www.youtube.com/api/timedtext?v=${videoId}&lang=en`);
         if (response.ok) {
           const xmlText = await response.text();
-          console.log("Fallback method received XML, length:", xmlText.length);
           
           if (xmlText.includes('<text') && xmlText.length > 100) {
             const transcript = parseTranscriptXML(xmlText);
             if (transcript.length > 0) {
-              console.log(`Fallback method succeeded. Parsed transcript length: ${transcript.length}`);
+              // Process fallback transcript with OpenAI
+              const fullTranscript = transcript.map(t => t.text).join(" ");
+              const structuredNotes = await createStructuredNotes(fullTranscript, `Video ID: ${videoId}`);
+              
               return NextResponse.json({
-                transcript,
+                notes: structuredNotes,
                 title: `Video ID: ${videoId}`,
                 videoId,
-                method: "fallback"
+                method: "fallback",
+                transcriptLength: fullTranscript.length
               });
             }
           }
         }
       } catch (fallbackError) {
-        console.error("Fallback method also failed:", fallbackError);
+        // Fallback failed, continue to error handling
       }
 
       // If all methods failed, return appropriate error
@@ -115,10 +142,64 @@ export async function POST(request: NextRequest) {
 
   } catch (error) {
     console.error("Unexpected error in transcript API:", error);
+    
+    // Always return JSON, never HTML
     return NextResponse.json(
-      { error: "An unexpected error occurred while processing the request." },
+      { 
+        error: "An unexpected error occurred while processing the request.",
+        details: error instanceof Error ? error.message : "Unknown error"
+      },
       { status: 500 }
     );
+  }
+}
+
+// Function to create structured notes using OpenAI
+async function createStructuredNotes(transcript: string, videoTitle: string) {
+  try {
+    const prompt = `Create well-structured, comprehensive study notes from the following YouTube video transcript. 
+
+Video Title: ${videoTitle}
+
+Requirements:
+1. Organize content into clear, logical sections with descriptive headings
+2. Use bullet points for key concepts, facts, and important details
+3. Include main topics, subtopics, and supporting points
+4. Make it easy to read and study from
+5. Focus on the most important information
+6. Use clear, concise language
+7. Structure should be: Main Topic → Subtopic → Key Points
+
+Transcript:
+${transcript}
+
+Please format the response as clean, structured notes with proper headings and bullet points.`;
+
+    if (!openai) {
+      throw new Error("OpenAI client not available");
+    }
+
+    const completion = await openai.chat.completions.create({
+      model: "gpt-3.5-turbo",
+      messages: [
+        {
+          role: "system",
+          content: "You are an expert at creating clear, structured study notes from video transcripts. Focus on organization, clarity, and educational value."
+        },
+        {
+          role: "user",
+          content: prompt
+        }
+      ],
+      max_tokens: 2000,
+      temperature: 0.3,
+    });
+
+    const notes = completion.choices[0]?.message?.content || "Failed to generate notes";
+    return notes;
+  } catch (error) {
+    console.error("Error generating structured notes:", error);
+    throw new Error("Failed to generate structured notes");
   }
 }
 

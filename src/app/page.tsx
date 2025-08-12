@@ -1,19 +1,22 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useRef } from "react";
 
-interface TranscriptData {
-  text: string;
-  duration: number;
-  offset: number;
+interface NotesData {
+  notes: string;
+  title: string;
+  videoId: string;
+  transcriptLength: number;
 }
 
 export default function Home() {
   const [youtubeUrl, setYoutubeUrl] = useState("");
-  const [transcript, setTranscript] = useState<TranscriptData[]>([]);
+  const [notes, setNotes] = useState<NotesData | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [loadingPhase, setLoadingPhase] = useState("");
   const [error, setError] = useState("");
-  const [videoTitle, setVideoTitle] = useState("");
+  const [copySuccess, setCopySuccess] = useState("");
+  const notesRef = useRef<HTMLDivElement>(null);
 
   const extractVideoId = (url: string): string | null => {
     const regex = /(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/;
@@ -34,9 +37,10 @@ export default function Home() {
     }
 
     setIsLoading(true);
+    setLoadingPhase("Extracting transcript from YouTube...");
     setError("");
-    setTranscript([]);
-    setVideoTitle("");
+    setNotes(null);
+    setCopySuccess("");
 
     try {
       const response = await fetch("/api/transcript", {
@@ -48,16 +52,44 @@ export default function Home() {
       });
 
       if (!response.ok) {
-        throw new Error("Failed to fetch transcript");
+        // Try to parse error response
+        let errorMessage = "Failed to fetch transcript";
+        try {
+          const errorData = await response.json();
+          errorMessage = errorData.error || errorMessage;
+          if (errorData.details) {
+            errorMessage += `: ${errorData.details}`;
+          }
+        } catch (parseError) {
+          // If we can't parse JSON, get the text content
+          try {
+            const errorText = await response.text();
+            if (errorText.includes("<!DOCTYPE")) {
+              errorMessage = "Server returned HTML instead of JSON. This usually means there's a server error. Please check the console and try again.";
+            } else {
+              errorMessage = `Server error: ${response.status} ${response.statusText}`;
+            }
+          } catch (textError) {
+            errorMessage = `Server error: ${response.status} ${response.statusText}`;
+          }
+        }
+        throw new Error(errorMessage);
       }
 
+      setLoadingPhase("Processing with AI to create structured notes...");
+      
       const data = await response.json();
-      setTranscript(data.transcript);
-      setVideoTitle(data.title);
+      
+      if (!data.notes) {
+        throw new Error("API response missing notes data");
+      }
+      
+      setNotes(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to process YouTube URL");
     } finally {
       setIsLoading(false);
+      setLoadingPhase("");
     }
   };
 
@@ -67,96 +99,267 @@ export default function Home() {
     }
   };
 
-  const formatTime = (seconds: number): string => {
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs.toString().padStart(2, "0")}`;
+  const handleCopyNotes = async () => {
+    if (!notes?.notes) return;
+    
+    try {
+      await navigator.clipboard.writeText(notes.notes);
+      setCopySuccess("Notes copied to clipboard!");
+      setTimeout(() => setCopySuccess(""), 3000);
+    } catch (err) {
+      // Fallback for older browsers
+      const textArea = document.createElement("textarea");
+      textArea.value = notes.notes;
+      document.body.appendChild(textArea);
+      textArea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textArea);
+      setCopySuccess("Notes copied to clipboard!");
+      setTimeout(() => setCopySuccess(""), 3000);
+    }
+  };
+
+  const handleDownloadPDF = async () => {
+    if (!notesRef.current || !notes) return;
+
+    try {
+      const { jsPDF } = await import("jspdf");
+      const html2canvas = await import("html2canvas");
+      
+      const canvas = await html2canvas.default(notesRef.current, {
+        scale: 2,
+        useCORS: true,
+        allowTaint: true,
+      });
+
+      const imgData = canvas.toDataURL("image/png");
+      const pdf = new jsPDF("p", "mm", "a4");
+      const imgWidth = 210;
+      const pageHeight = 295;
+      const imgHeight = (canvas.height * imgWidth) / canvas.width;
+      let heightLeft = imgHeight;
+
+      let position = 0;
+
+      pdf.addImage(imgData, "PNG", 0, position, imgWidth, imgHeight);
+      heightLeft -= pageHeight;
+
+      while (heightLeft >= 0) {
+        position = heightLeft - imgHeight;
+        pdf.addPage();
+        pdf.addImage(imgData, "PNG", 0, position, imgWidth, imgHeight);
+        heightLeft -= pageHeight;
+      }
+
+      pdf.save(`${notes.title.replace(/[^a-z0-9]/gi, "_")}_notes.pdf`);
+    } catch (err) {
+      setError("Failed to generate PDF. Please try again.");
+    }
+  };
+
+  const formatNotes = (notesText: string) => {
+    // Convert markdown-style formatting to HTML
+    return notesText
+      .split('\n')
+      .map((line, index) => {
+        if (line.startsWith('#')) {
+          // Headings
+          const level = line.match(/^#+/)?.[0].length || 1;
+          const text = line.replace(/^#+\s*/, '');
+          return `<h${Math.min(level, 6)} class="font-bold text-lg text-gray-800 mb-2">${text}</h${Math.min(level, 6)}>`;
+        } else if (line.startsWith('- ') || line.startsWith('* ')) {
+          // Bullet points
+          const text = line.replace(/^[-*]\s*/, '');
+          return `<li class="ml-4 mb-1 text-gray-700">${text}</li>`;
+        } else if (line.trim() === '') {
+          // Empty lines
+          return '<br>';
+        } else if (line.match(/^\d+\./)) {
+          // Numbered lists
+          const text = line.replace(/^\d+\.\s*/, '');
+          return `<li class="ml-4 mb-1 text-gray-700">${text}</li>`;
+        } else {
+          // Regular text
+          return `<p class="mb-2 text-gray-700">${line}</p>`;
+        }
+      })
+      .join('');
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-4">
-      <div className="max-w-4xl mx-auto">
+    <div className="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-indigo-100">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {/* Header */}
-        <div className="text-center mb-8">
-          <h1 className="text-4xl font-bold text-gray-800 mb-2">
-            YouTube Transcript Extractor
+        <div className="text-center mb-12">
+          <div className="inline-flex items-center justify-center w-16 h-16 bg-gradient-to-r from-blue-600 to-indigo-600 rounded-2xl mb-6 shadow-lg">
+            <svg className="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+            </svg>
+          </div>
+          <h1 className="text-5xl font-bold bg-gradient-to-r from-gray-900 via-blue-800 to-indigo-800 bg-clip-text text-transparent mb-4">
+            YouTube Study Notes Generator
           </h1>
-          <p className="text-gray-600 text-lg">
-            Extract transcripts from any YouTube video
+          <p className="text-xl text-gray-600 max-w-2xl mx-auto leading-relaxed">
+            Transform any YouTube video into comprehensive, AI-powered study notes with just one click
           </p>
         </div>
 
         {/* Input Section */}
-        <div className="bg-white rounded-lg shadow-lg p-6 mb-6">
-          <div className="flex flex-col sm:flex-row gap-4">
-            <input
-              type="text"
-              value={youtubeUrl}
-              onChange={(e) => setYoutubeUrl(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="Enter YouTube URL (e.g., https://www.youtube.com/watch?v=...)"
-              className="flex-1 px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all"
-              aria-label="YouTube URL input"
-            />
-            <button
-              onClick={handleProcessUrl}
-              disabled={isLoading}
-              className="px-6 py-3 bg-blue-600 text-white font-semibold rounded-lg hover:bg-blue-700 focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
-              aria-label="Process YouTube URL"
-            >
-              {isLoading ? "Processing..." : "Extract Transcript"}
-            </button>
+        <div className="bg-white/80 backdrop-blur-sm rounded-2xl shadow-xl border border-white/20 p-8 mb-8">
+          <div className="flex flex-col lg:flex-row gap-6">
+            <div className="flex-1">
+              <label htmlFor="youtube-url" className="block text-sm font-semibold text-gray-700 mb-3">
+                YouTube Video URL
+              </label>
+              <input
+                id="youtube-url"
+                type="text"
+                value={youtubeUrl}
+                onChange={(e) => setYoutubeUrl(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder="https://www.youtube.com/watch?v=..."
+                className="w-full px-6 py-4 text-lg border-2 border-gray-200 rounded-xl focus:ring-4 focus:ring-blue-500/20 focus:border-blue-500 outline-none transition-all duration-200 bg-white/50 backdrop-blur-sm"
+                aria-label="YouTube URL input"
+                disabled={isLoading}
+              />
+            </div>
+            <div className="lg:w-auto">
+              <label className="block text-sm font-semibold text-gray-700 mb-3 opacity-0">
+                Generate
+              </label>
+              <button
+                onClick={handleProcessUrl}
+                disabled={isLoading}
+                className="w-full lg:w-auto px-8 py-4 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-semibold text-lg rounded-xl shadow-lg hover:shadow-xl focus:ring-4 focus:ring-blue-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all duration-200 transform hover:scale-105"
+                aria-label="Generate Study Notes"
+              >
+                {isLoading ? (
+                  <div className="flex items-center gap-3">
+                    <div className="animate-spin rounded-full h-5 w-5 border-2 border-white border-t-transparent"></div>
+                    Processing...
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-3">
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
+                    </svg>
+                    Generate Notes
+                  </div>
+                )}
+              </button>
+            </div>
           </div>
           
           {error && (
-            <div className="mt-4 p-3 bg-red-100 border border-red-300 text-red-700 rounded-lg">
-              {error}
+            <div className="mt-6 p-4 bg-red-50 border border-red-200 rounded-xl">
+              <div className="flex items-center gap-3">
+                <svg className="w-5 h-5 text-red-500 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                  <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
+                </svg>
+                <span className="text-red-700 font-medium">{error}</span>
+              </div>
             </div>
           )}
         </div>
 
-        {/* Video Title */}
-        {videoTitle && (
-          <div className="bg-white rounded-lg shadow-lg p-6 mb-6">
-            <h2 className="text-xl font-semibold text-gray-800 mb-2">Video Title</h2>
-            <p className="text-gray-700">{videoTitle}</p>
-          </div>
-        )}
-
-        {/* Transcript Section */}
-        {transcript.length > 0 && (
-          <div className="bg-white rounded-lg shadow-lg p-6">
-            <h2 className="text-xl font-semibold text-gray-800 mb-4">Transcript</h2>
-            <div className="space-y-3 max-h-96 overflow-y-auto">
-              {transcript.map((segment, index) => (
-                <div
-                  key={index}
-                  className="flex items-start gap-3 p-3 bg-gray-50 rounded-lg hover:bg-gray-100 transition-colors"
-                >
-                  <span className="text-sm text-blue-600 font-mono bg-blue-100 px-2 py-1 rounded min-w-[60px] text-center">
-                    {formatTime(segment.offset / 1000)}
+        {/* Notes Display Section */}
+        {notes && (
+          <div className="bg-white/80 backdrop-blur-sm rounded-2xl shadow-xl border border-white/20 p-8">
+            {/* Notes Header */}
+            <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center mb-8 pb-6 border-b border-gray-200">
+              <div className="flex-1">
+                <h2 className="text-3xl font-bold text-gray-900 mb-3">{notes.title}</h2>
+                <div className="flex items-center gap-4 text-sm text-gray-600">
+                  <span className="flex items-center gap-2">
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                    </svg>
+                    {notes.transcriptLength.toLocaleString()} characters
                   </span>
-                  <p className="text-gray-700 leading-relaxed">{segment.text}</p>
+                  <span className="flex items-center gap-2">
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                    AI Generated
+                  </span>
                 </div>
-              ))}
-            </div>
-            
-            {/* Summary Stats */}
-            <div className="mt-6 pt-4 border-t border-gray-200">
-              <div className="flex flex-wrap gap-4 text-sm text-gray-600">
-                <span>Total segments: {transcript.length}</span>
-                <span>Duration: {formatTime(transcript[transcript.length - 1]?.offset / 1000 || 0)}</span>
-                <span>Total words: {transcript.reduce((acc, seg) => acc + seg.text.split(' ').length, 0)}</span>
+              </div>
+              
+              {/* Action Buttons */}
+              <div className="flex gap-4 mt-6 lg:mt-0">
+                <button
+                  onClick={handleCopyNotes}
+                  className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl shadow-lg hover:shadow-xl focus:ring-4 focus:ring-emerald-500/20 transition-all duration-200 transform hover:scale-105"
+                  aria-label="Copy notes to clipboard"
+                >
+                  <div className="flex items-center gap-2">
+                    {copySuccess ? (
+                      <>
+                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                        </svg>
+                        Copied!
+                      </>
+                    ) : (
+                      <>
+                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                        </svg>
+                        Copy Notes
+                      </>
+                    )}
+                  </div>
+                </button>
+                <button
+                  onClick={handleDownloadPDF}
+                  className="px-6 py-3 bg-violet-600 hover:bg-violet-700 text-white font-semibold rounded-xl shadow-lg hover:shadow-xl focus:ring-4 focus:ring-violet-500/20 transition-all duration-200 transform hover:scale-105"
+                  aria-label="Download notes as PDF"
+                >
+                  <div className="flex items-center gap-2">
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                    </svg>
+                    Download PDF
+                  </div>
+                </button>
               </div>
             </div>
+
+            {/* Notes Content */}
+            <div 
+              ref={notesRef}
+              className="prose prose-lg max-w-none bg-white/50 backdrop-blur-sm rounded-xl p-8 border border-gray-100"
+              dangerouslySetInnerHTML={{ __html: formatNotes(notes.notes) }}
+            />
           </div>
         )}
 
         {/* Loading State */}
         {isLoading && (
-          <div className="bg-white rounded-lg shadow-lg p-6 text-center">
-            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto mb-4"></div>
-            <p className="text-gray-600">Extracting transcript from YouTube video...</p>
+          <div className="bg-white/80 backdrop-blur-sm rounded-2xl shadow-xl border border-white/20 p-12 text-center">
+            <div className="relative">
+              <div className="w-20 h-20 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin mx-auto mb-6"></div>
+              <div className="absolute inset-0 flex items-center justify-center">
+                <div className="w-12 h-12 bg-gradient-to-r from-blue-600 to-indigo-600 rounded-full animate-pulse"></div>
+              </div>
+            </div>
+            <h3 className="text-xl font-semibold text-gray-800 mb-3">{loadingPhase}</h3>
+            <p className="text-gray-600 mb-6">This may take a few minutes for longer videos...</p>
+            
+            {/* Progress Steps */}
+            <div className="flex justify-center">
+              <div className="flex items-center space-x-6">
+                <div className="flex items-center">
+                  <div className="w-4 h-4 bg-blue-600 rounded-full animate-pulse"></div>
+                  <span className="ml-3 text-sm text-gray-700 font-medium">Extracting transcript</span>
+                </div>
+                <div className="w-12 h-0.5 bg-gray-300"></div>
+                <div className="flex items-center">
+                  <div className="w-4 h-4 bg-gray-300 rounded-full"></div>
+                  <span className="ml-3 text-sm text-gray-400">AI processing</span>
+                </div>
+              </div>
+            </div>
           </div>
         )}
       </div>
