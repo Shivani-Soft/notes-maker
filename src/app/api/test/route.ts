@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { YoutubeLoader } from "@langchain/community/document_loaders/web/youtube";
 
+// Force dynamic rendering for this route
+export const dynamic = 'force-dynamic';
+
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
@@ -10,10 +13,10 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "Video ID parameter required" }, { status: 400 });
     }
 
-    console.log(`Testing LangChain YouTube loader for video ID: ${videoId}`);
+    const timestamp = new Date().toISOString();
+    let testResult: any = { success: false, error: "Not tested" };
 
-    // Test Method 1: LangChain YouTube loader
-    let method1Result = null;
+    // Test LangChain YouTube Loader
     try {
       const youtubeUrl = `https://www.youtube.com/watch?v=${videoId}`;
       const loader = YoutubeLoader.createFromUrl(youtubeUrl, {
@@ -22,8 +25,9 @@ export async function GET(request: NextRequest) {
       });
       
       const docs = await loader.load();
-      method1Result = {
+      testResult = {
         success: true,
+        method: "LangChain YouTube Loader",
         documentsCount: docs?.length || 0,
         sample: docs?.slice(0, 2).map(doc => ({
           content: doc.pageContent.substring(0, 100) + "...",
@@ -31,42 +35,29 @@ export async function GET(request: NextRequest) {
         })) || []
       };
     } catch (error) {
-      method1Result = {
+      testResult = {
         success: false,
-        error: error instanceof Error ? error.message : String(error)
-      };
-    }
-
-    // Test Method 2: Direct YouTube API (fallback)
-    let method2Result = null;
-    try {
-      const response = await fetch(`https://www.youtube.com/api/timedtext?v=${videoId}&lang=en`);
-      const xmlText = await response.text();
-      method2Result = {
-        success: response.ok,
-        status: response.status,
-        xmlLength: xmlText.length,
-        hasTranscriptData: xmlText.includes('<text'),
-        sampleXml: xmlText.substring(0, 500)
-      };
-    } catch (error) {
-      method2Result = {
-        success: false,
-        error: error instanceof Error ? error.message : String(error)
+        method: "LangChain YouTube Loader",
+        error: error instanceof Error ? error.message : "Unknown error"
       };
     }
 
     return NextResponse.json({
       videoId,
-      timestamp: new Date().toISOString(),
-      method1: method1Result,
-      method2: method2Result
+      timestamp,
+      testResult,
+      summary: {
+        langchain: testResult.success ? "Working" : "Failed"
+      }
     });
 
   } catch (error) {
-    console.error("Test route error:", error);
+    console.error("Error in test endpoint:", error);
     return NextResponse.json(
-      { error: "Test failed", details: error instanceof Error ? error.message : String(error) },
+      { 
+        error: "Test endpoint failed",
+        details: error instanceof Error ? error.message : "Unknown error"
+      },
       { status: 500 }
     );
   }

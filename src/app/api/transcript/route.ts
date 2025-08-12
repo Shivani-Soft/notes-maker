@@ -85,39 +85,15 @@ export async function POST(request: NextRequest) {
         notes: structuredNotes,
         title,
         videoId,
+        method: "langchain",
         metadata: docs[0]?.metadata || {},
         transcriptLength: fullTranscript.length
       });
 
     } catch (loaderError) {
-      // Fallback: Try direct YouTube API as backup
-      try {
-        const response = await fetch(`https://www.youtube.com/api/timedtext?v=${videoId}&lang=en`);
-        if (response.ok) {
-          const xmlText = await response.text();
-          
-          if (xmlText.includes('<text') && xmlText.length > 100) {
-            const transcript = parseTranscriptXML(xmlText);
-            if (transcript.length > 0) {
-              // Process fallback transcript with OpenAI
-              const fullTranscript = transcript.map(t => t.text).join(" ");
-              const structuredNotes = await createStructuredNotes(fullTranscript, `Video ID: ${videoId}`);
-              
-              return NextResponse.json({
-                notes: structuredNotes,
-                title: `Video ID: ${videoId}`,
-                videoId,
-                method: "fallback",
-                transcriptLength: fullTranscript.length
-              });
-            }
-          }
-        }
-      } catch (fallbackError) {
-        // Fallback failed, continue to error handling
-      }
-
-      // If all methods failed, return appropriate error
+      console.error("LangChain YouTube loader error:", loaderError);
+      
+      // If LangChain method failed, return appropriate error
       if (loaderError instanceof Error) {
         if (loaderError.message.includes("No transcript available")) {
           return NextResponse.json(
@@ -200,33 +176,6 @@ Please format the response as clean, structured notes with proper headings and b
   } catch (error) {
     console.error("Error generating structured notes:", error);
     throw new Error("Failed to generate structured notes");
-  }
-}
-
-// Helper function to parse YouTube transcript XML (fallback method)
-function parseTranscriptXML(xmlText: string) {
-  try {
-    // Simple XML parsing for transcript data
-    const textMatches = xmlText.match(/<text[^>]*>([^<]+)<\/text>/g);
-    if (!textMatches) return [];
-
-    return textMatches.map((match, index) => {
-      const text = match.replace(/<[^>]*>/g, '');
-      const startMatch = match.match(/start="([^"]+)"/);
-      const durMatch = match.match(/dur="([^"]+)"/);
-      
-      const start = startMatch ? parseFloat(startMatch[1]) : index * 5;
-      const duration = durMatch ? parseFloat(durMatch[1]) : 5;
-      
-      return {
-        text: text.trim(),
-        duration: duration * 1000, // Convert to milliseconds
-        offset: start * 1000, // Convert to milliseconds
-      };
-    }).filter(item => item.text.length > 0);
-  } catch (error) {
-    console.error("Error parsing transcript XML:", error);
-    return [];
   }
 }
 
